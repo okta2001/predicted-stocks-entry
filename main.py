@@ -160,7 +160,26 @@ class Trader:
         print(datetime.now(timezone.utc).isoformat(), body, flush=True)
         if self.dry:
             return {}
-        resp = api("/v1/orders", self.key, body)
+        # Venue caps an order at 10% of last-minute volume (volume_cap with
+        # max_qty in the refusal): shrink qty/notional and retry.
+        import re
+
+        for attempt in range(4):
+            try:
+                resp = api("/v1/orders", self.key, body)
+                break
+            except RuntimeError as exc:
+                m = re.search(r'"max_qty":\s*"?([0-9.]+)', str(exc))
+                if "volume_cap" not in str(exc) or not m or attempt == 3:
+                    raise
+                cap_qty = float(m.group(1)) * 0.9
+                if "qty" in body:
+                    body["qty"] = f"{cap_qty:.6f}"
+                elif "notional" in body and float(body["notional"]) > 0:
+                    # scale notional down by the same proportion the cap
+                    # implies is unknown; halve until accepted
+                    body["notional"] = f"{float(body['notional']) / 2:.2f}"
+                print("volume cap retry", body, flush=True)
         print(json.dumps(resp)[:500], flush=True)
         return resp
 
