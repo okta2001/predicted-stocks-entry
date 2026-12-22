@@ -65,25 +65,41 @@ def sandbox_copy() -> int:
     return 0
 
 
+def fetch_json(url: str, headers: dict | None = None,
+               payload: dict | None = None, method: str | None = None):
+    # curl subprocess: urllib hits IncompleteRead on chunked responses
+    # through some egress proxies; curl handles them reliably.
+    import subprocess
+
+    cmd = ["curl", "-sS", "--max-time", "30", "-w", "\n%{http_code}"]
+    for name, value in (headers or {}).items():
+        cmd += ["-H", f"{name}: {value}"]
+    verb = method or ("GET" if payload is None else "POST")
+    if verb != "GET":
+        cmd += ["-X", verb]
+    if payload is not None:
+        cmd += ["-d", json.dumps(payload)]
+    cmd.append(url)
+    out = subprocess.run(cmd, capture_output=True, text=True, timeout=40)
+    body, _, code = out.stdout.rpartition("\n")
+    if out.returncode != 0 or not code.strip().isdigit() or int(code) >= 400:
+        raise RuntimeError(f"HTTP {code.strip()} {url}: {(body or out.stderr)[:300]}")
+    return json.loads(body)
+
+
 def api(path: str, key: str, payload: dict | None = None, method: str | None = None):
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(
-        API + path, data=data,
-        method=method or ("GET" if payload is None else "POST"),
-        headers={"Authorization": f"Bearer {key}",
-                 "Content-Type": "application/json",
-                 "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read().decode())
+    return fetch_json(API + path,
+                      {"Authorization": f"Bearer {key}",
+                       "Content-Type": "application/json",
+                       "Accept": "application/json"},
+                      payload=payload, method=method)
 
 
 def yahoo_daily(symbol: str, rng: str = "6mo") -> list[tuple[int, float, float]]:
     """Return [(ts, open, close), ...] daily bars from Yahoo chart API."""
     url = (f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
            f"?range={rng}&interval=1d")
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as resp:
-        doc = json.loads(resp.read().decode())
+    doc = fetch_json(url, {"User-Agent": "Mozilla/5.0"})
     res = doc["chart"]["result"][0]
     ts = res["timestamp"]
     q = res["indicators"]["quote"][0]
@@ -177,8 +193,7 @@ def live(phase: str) -> int:
     # than chase. A hard gap down keeps full gross (entry is cheaper).
     try:
         url = "https://query1.finance.yahoo.com/v8/finance/chart/SPY?range=5d&interval=1d&includePrePost=true"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        doc = json.loads(urllib.request.urlopen(req, timeout=20).read())["chart"]["result"][0]
+        doc = fetch_json(url, {"User-Agent": "Mozilla/5.0"})["chart"]["result"][0]
         price = float(doc["meta"]["regularMarketPrice"])
         closes = [c for c in doc["indicators"]["quote"][0]["close"] if c]
         prev_close = closes[-1] if abs(closes[-1] - price) > 1e-9 else closes[-2]
